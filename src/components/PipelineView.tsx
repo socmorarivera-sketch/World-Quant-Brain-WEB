@@ -1,0 +1,505 @@
+import { useState } from 'react';
+import {
+  ResponsiveContainer,
+  ComposedChart,
+  Line,
+  Area,
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  ReferenceLine,
+  Cell,
+} from 'recharts';
+import { Play, AlertCircle, CheckCircle2, Ban } from 'lucide-react';
+import type { PipelineOutput } from '../lib/types';
+
+interface PipelineViewProps {
+  result: PipelineOutput | null;
+  loading: boolean;
+  onRunSample: (params: {
+    seed: number;
+    tThreshold: number;
+    degreesOfFreedom: number;
+    numSimulations: number;
+    riskAversion: number;
+    lookback: number;
+  }) => Promise<void>;
+  error: string | null;
+}
+
+function covColor(val: number, maxAbs: number): string {
+  if (maxAbs <= 0) return 'transparent';
+  const ratio = Math.min(1, Math.abs(val) / maxAbs);
+  if (val >= 0) {
+    return `rgba(29, 78, 216, ${(0.08 + ratio * 0.52).toFixed(2)})`;
+  }
+  return `rgba(220, 38, 38, ${(0.08 + ratio * 0.45).toFixed(2)})`;
+}
+
+export function PipelineView({ result, loading, onRunSample, error }: PipelineViewProps) {
+  const [seed, setSeed] = useState(2026);
+  const [tThreshold, setTThreshold] = useState(2.0);
+  const [degreesOfFreedom, setDegreesOfFreedom] = useState(5);
+  const [numSimulations, setNumSimulations] = useState(60);
+  const [riskAversion, setRiskAversion] = useState(3.0);
+  const [lookback, setLookback] = useState(18);
+
+  const handleRun = () => {
+    onRunSample({ seed, tThreshold, degreesOfFreedom, numSimulations, riskAversion, lookback });
+  };
+
+  const m2Data = result
+    ? Object.entries(result.m2.featureWeights)
+        .map(([feature, weight]) => ({ feature, weight: Number(weight.toFixed(6)) }))
+        .sort((a, b) => Math.abs(b.weight) - Math.abs(a.weight))
+    : [];
+
+  const m6Data = result?.m6
+    ? result.m6.assets
+        .map((asset) => ({
+          asset,
+          weightPct: Number((result.m6!.weights[asset] * 100).toFixed(2)),
+          stdPct: Number((result.m6!.weightStd[asset] * 100).toFixed(2)),
+        }))
+        .sort((a, b) => b.weightPct - a.weightPct)
+    : [];
+
+  const maxCov = result
+    ? Math.max(
+        ...result.m5.covariance.flatMap((row) => row.map((v) => Math.abs(v))),
+        1e-12
+      )
+    : 1;
+
+  return (
+    <div className="space-y-6">
+      {/* Control Strip */}
+      <section className="bg-white border border-slate-200 rounded-lg p-5">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div className="space-y-1">
+            <h2 className="text-base font-semibold text-slate-900">
+              Six-Module Quantitative Pipeline
+            </h2>
+            <p className="text-xs text-slate-500">
+              Executes M1 LSTAR · M2 Elastic Net (ρ = 0.5) · M3 Walk-Forward Ensemble + ZFR · M4 Fama-MacBeth · M5 Ledoit-Wolf CAPM · M6 REF t-Student
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleRun}
+            disabled={loading}
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Play className="w-3.5 h-3.5" />
+            {loading ? 'Running Pipeline...' : 'Run Sample Pipeline'}
+          </button>
+        </div>
+
+        <div className="mt-4 pt-4 border-t border-slate-100 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+          <label className="space-y-1">
+            <span className="block text-[11px] font-medium text-slate-600">Dataset seed</span>
+            <input
+              type="number"
+              value={seed}
+              onChange={(e) => setSeed(Number(e.target.value) || 2026)}
+              className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-200 rounded bg-slate-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-blue-600"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="block text-[11px] font-medium text-slate-600">M1 lookback</span>
+            <input
+              type="number"
+              min={5}
+              max={40}
+              value={lookback}
+              onChange={(e) => setLookback(Number(e.target.value) || 18)}
+              className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-200 rounded bg-slate-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-blue-600"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="block text-[11px] font-medium text-slate-600">M4 t-threshold</span>
+            <input
+              type="number"
+              step={0.1}
+              min={0.5}
+              value={tThreshold}
+              onChange={(e) => setTThreshold(Number(e.target.value) || 2.0)}
+              className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-200 rounded bg-slate-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-blue-600"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="block text-[11px] font-medium text-slate-600">M6 t-Student df</span>
+            <input
+              type="number"
+              min={3}
+              max={30}
+              value={degreesOfFreedom}
+              onChange={(e) => setDegreesOfFreedom(Number(e.target.value) || 5)}
+              className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-200 rounded bg-slate-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-blue-600"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="block text-[11px] font-medium text-slate-600">M6 MC paths</span>
+            <input
+              type="number"
+              min={10}
+              max={250}
+              value={numSimulations}
+              onChange={(e) => setNumSimulations(Number(e.target.value) || 60)}
+              className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-200 rounded bg-slate-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-blue-600"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="block text-[11px] font-medium text-slate-600">M6 risk aversion</span>
+            <input
+              type="number"
+              step={0.5}
+              min={0.5}
+              value={riskAversion}
+              onChange={(e) => setRiskAversion(Number(e.target.value) || 3.0)}
+              className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-200 rounded bg-slate-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-blue-600"
+            />
+          </label>
+        </div>
+
+        {error && (
+          <div className="mt-4 flex items-center gap-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded px-3 py-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{error}</span>
+          </div>
+        )}
+      </section>
+
+      {!result && !loading && (
+        <section className="bg-white border border-slate-200 rounded-lg p-12 text-center">
+          <h3 className="text-sm font-semibold text-slate-900">No pipeline run yet</h3>
+          <p className="mt-1.5 text-xs text-slate-500 max-w-md mx-auto">
+            Run the six-module pipeline against a deterministic 8-asset synthetic market panel (160 trading days) to inspect walk-forward LSTAR regimes, Elastic Net selection, Fama-MacBeth certification, Ledoit-Wolf shrinkage, and REF portfolio weights.
+          </p>
+          <button
+            type="button"
+            onClick={handleRun}
+            className="mt-5 inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-md transition-colors cursor-pointer"
+          >
+            <Play className="w-3.5 h-3.5" />
+            Run Sample Pipeline
+          </button>
+        </section>
+      )}
+
+      {loading && (
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+          {[1, 2, 3, 4].map((i) => (
+            <div key={i} className="h-24 bg-white border border-slate-200 rounded-lg animate-pulse" />
+          ))}
+        </div>
+      )}
+
+      {result && !loading && (
+        <>
+          {/* Halt notice if M4 gate stopped M6 */}
+          {result.status === 'HALTED_AT_M4' && (
+            <div className="flex items-start gap-3 bg-amber-50 border border-amber-200 rounded-lg px-4 py-3 text-xs text-amber-900">
+              <Ban className="w-4 h-4 mt-0.5 shrink-0 text-amber-700" />
+              <div>
+                <p className="font-semibold">Pipeline halted at Module 4 certification gate</p>
+                <p className="mt-0.5 text-amber-800">{result.haltReason}</p>
+              </div>
+            </div>
+          )}
+
+          {/* Summary KPI row */}
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
+            <div className="bg-white border border-slate-200 rounded-lg p-4">
+              <p className="text-[11px] font-medium text-slate-500">M1 LSTAR threshold</p>
+              <p className="mt-1 text-xl font-semibold font-mono tabular-nums text-slate-900">
+                {(result.m1.finalThreshold * 100).toFixed(2)}%
+              </p>
+              <p className="mt-1 text-[11px] text-slate-500 font-mono tabular-nums">
+                γ = {result.m1.finalGamma.toFixed(2)} · {result.m1.nOutOfSample} OOS days
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-lg p-4">
+              <p className="text-[11px] font-medium text-slate-500">M2 Selected features</p>
+              <p className="mt-1 text-xl font-semibold font-mono tabular-nums text-slate-900">
+                {result.m2.selectedFeatures.length}
+              </p>
+              <p className="mt-1 text-[11px] text-slate-500 font-mono tabular-nums">
+                α = {result.m2.bestAlpha.toExponential(2)} · ρ = {result.m2.l1Ratio}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-lg p-4">
+              <p className="text-[11px] font-medium text-slate-500">M4 Fama-MacBeth t-stat</p>
+              <p className="mt-1 text-xl font-semibold font-mono tabular-nums text-slate-900">
+                {result.m4.tStat.toFixed(3)}
+              </p>
+              <p className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium">
+                {result.m4.isCertified ? (
+                  <>
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700" />
+                    <span className="text-emerald-700">Certified (&gt; {result.m4.tThreshold})</span>
+                  </>
+                ) : (
+                  <>
+                    <AlertCircle className="w-3.5 h-3.5 text-amber-700" />
+                    <span className="text-amber-700">Not certified (≤ {result.m4.tThreshold})</span>
+                  </>
+                )}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-lg p-4">
+              <p className="text-[11px] font-medium text-slate-500">M5 Shrinkage intensity δ</p>
+              <p className="mt-1 text-xl font-semibold font-mono tabular-nums text-slate-900">
+                {result.m5.shrinkageIntensity.toFixed(3)}
+              </p>
+              <p className="mt-1 text-[11px] text-slate-500 font-mono tabular-nums">
+                {result.m5.nObservations} obs · {result.m5.assets.length} assets
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-lg p-4">
+              <p className="text-[11px] font-medium text-slate-500">M6 REF Execution</p>
+              <p className="mt-1 text-xl font-semibold font-mono tabular-nums text-slate-900">
+                {result.elapsedMs} ms
+              </p>
+              <p className="mt-1 text-[11px] text-slate-500 font-mono tabular-nums">
+                {result.m6 ? `${result.m6.numSimulations} paths · ν=${result.m6.degreesOfFreedom}` : 'Halted at M4'}
+              </p>
+            </div>
+          </div>
+
+          {/* Row 1: M1 LSTAR & M2 Elastic Net */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            <div className="lg:col-span-7 bg-white border border-slate-200 rounded-lg p-5">
+              <div className="mb-3">
+                <h3 className="text-sm font-semibold text-slate-900">
+                  01. LSTAR Regime Probability & Market Price
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Walk-forward transition probability (right axis) vs benchmark price (left axis) · Calibration window: {result.m1.initialTrainSize} days
+                </p>
+              </div>
+              <div className="h-64">
+                <ResponsiveContainer width="100%" height="100%">
+                  <ComposedChart data={result.m1.points} margin={{ top: 8, right: 12, bottom: 0, left: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                    <XAxis dataKey="date" tick={{ fontSize: 10, fill: '#64748b' }} minTickGap={28} />
+                    <YAxis
+                      yAxisId="price"
+                      domain={['auto', 'auto']}
+                      tick={{ fontSize: 10, fill: '#64748b' }}
+                      width={42}
+                    />
+                    <YAxis
+                      yAxisId="prob"
+                      orientation="right"
+                      domain={[0, 1]}
+                      tick={{ fontSize: 10, fill: '#1d4ed8' }}
+                      width={34}
+                    />
+                    <Tooltip
+                      contentStyle={{ fontSize: 11, borderColor: '#cbd5e1', borderRadius: 6 }}
+                      formatter={(val: unknown, name: string) => {
+                        if (val === null || val === undefined) return ['—', name];
+                        const n = Number(val);
+                        return [name === 'Regime Prob' ? n.toFixed(3) : n.toFixed(2), name];
+                      }}
+                    />
+                    <Area
+                      yAxisId="prob"
+                      type="monotone"
+                      dataKey="regime_prob"
+                      name="Regime Prob"
+                      stroke="#1d4ed8"
+                      fill="#dbeafe"
+                      fillOpacity={0.6}
+                      strokeWidth={1.5}
+                      connectNulls={false}
+                    />
+                    <Line
+                      yAxisId="price"
+                      type="monotone"
+                      dataKey="close"
+                      name="Market Close"
+                      stroke="#0f172a"
+                      dot={false}
+                      strokeWidth={1.6}
+                    />
+                  </ComposedChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+
+            <div className="lg:col-span-5 bg-white border border-slate-200 rounded-lg p-5">
+              <div className="mb-3">
+                <h3 className="text-sm font-semibold text-slate-900">
+                  02. Elastic Net Selected Coefficients
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Date-grouped expanding TimeSeriesSplit CV · {result.m2.trainingRows} training rows
+                </p>
+              </div>
+              <div className="h-64">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart
+                    data={m2Data}
+                    layout="vertical"
+                    margin={{ top: 8, right: 16, bottom: 0, left: 12 }}
+                  >
+                    <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" horizontal={false} />
+                    <XAxis type="number" tick={{ fontSize: 10, fill: '#64748b' }} />
+                    <YAxis
+                      type="category"
+                      dataKey="feature"
+                      width={108}
+                      tick={{ fontSize: 11, fill: '#334155', fontFamily: 'IBM Plex Mono' }}
+                    />
+                    <ReferenceLine x={0} stroke="#64748b" />
+                    <Tooltip
+                      contentStyle={{ fontSize: 11, borderColor: '#cbd5e1', borderRadius: 6 }}
+                      formatter={(val: unknown) => [Number(val).toFixed(6), 'Coefficient']}
+                    />
+                    <Bar dataKey="weight" radius={[2, 2, 2, 2]}>
+                      {m2Data.map((entry) => (
+                        <Cell
+                          key={entry.feature}
+                          fill={entry.weight >= 0 ? '#1d4ed8' : '#dc2626'}
+                        />
+                      ))}
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+          </div>
+
+          {/* Row 2: M4 Fama-MacBeth & M6 REF Weights */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            <div className="lg:col-span-7 bg-white border border-slate-200 rounded-lg p-5">
+              <div className="mb-3">
+                <h3 className="text-sm font-semibold text-slate-900">
+                  04. Fama-MacBeth Cross-Sectional Slopes γ₁(t)
+                </h3>
+                <p className="text-xs text-slate-500 font-mono tabular-nums">
+                  λ̄ = {result.m4.lambdaMean.toFixed(6)} · SE = {result.m4.standardError.toFixed(6)} · n = {result.m4.nPeriods} periods
+                </p>
+              </div>
+              <div className="h-60">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={result.m4.periodSlopes} margin={{ top: 8, right: 12, bottom: 0, left: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                    <XAxis dataKey="date" tick={{ fontSize: 10, fill: '#64748b' }} minTickGap={24} />
+                    <YAxis tick={{ fontSize: 10, fill: '#64748b' }} width={48} />
+                    <ReferenceLine y={0} stroke="#64748b" />
+                    <ReferenceLine y={result.m4.lambdaMean} stroke="#1d4ed8" strokeDasharray="4 4" />
+                    <Tooltip
+                      contentStyle={{ fontSize: 11, borderColor: '#cbd5e1', borderRadius: 6 }}
+                      formatter={(val: unknown) => [Number(val).toFixed(6), 'γ₁(t)']}
+                    />
+                    <Bar dataKey="gamma_1" radius={[2, 2, 0, 0]}>
+                      {result.m4.periodSlopes.map((s) => (
+                        <Cell key={s.date} fill={s.gamma_1 >= 0 ? '#0f766e' : '#dc2626'} />
+                      ))}
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+
+            <div className="lg:col-span-5 bg-white border border-slate-200 rounded-lg p-5">
+              <div className="mb-3">
+                <h3 className="text-sm font-semibold text-slate-900">
+                  06. REF Optimal Portfolio Weights
+                </h3>
+                <p className="text-xs text-slate-500">
+                  {result.m6
+                    ? `Multivariate t-Student resampled average (sum = 100%, w ≥ 0)`
+                    : 'Not executed because Module 4 did not certify the Alpha signal'}
+                </p>
+              </div>
+              {result.m6 ? (
+                <div className="h-60">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={m6Data} margin={{ top: 8, right: 12, bottom: 0, left: 0 }}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                      <XAxis dataKey="asset" tick={{ fontSize: 11, fill: '#334155', fontFamily: 'IBM Plex Mono' }} />
+                      <YAxis tick={{ fontSize: 10, fill: '#64748b' }} unit="%" width={40} />
+                      <Tooltip
+                        contentStyle={{ fontSize: 11, borderColor: '#cbd5e1', borderRadius: 6 }}
+                        formatter={(val: unknown) => [`${Number(val).toFixed(2)}%`, 'Weight']}
+                      />
+                      <Bar dataKey="weightPct" fill="#1d4ed8" radius={[3, 3, 0, 0]} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              ) : (
+                <div className="h-60 flex items-center justify-center text-xs text-slate-500 border border-dashed border-slate-200 rounded">
+                  Lower M4 t-threshold or change seed to pass certification gate.
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Row 3: M5 Covariance Matrix & M3 Note */}
+          <section className="bg-white border border-slate-200 rounded-lg p-5">
+            <div className="flex flex-wrap items-baseline justify-between gap-2 mb-3">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">
+                  05. Ledoit-Wolf CAPM Shrunk Covariance Matrix (×10⁴)
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Frobenius plug-in shrinkage intensity δ = {result.m5.shrinkageIntensity.toFixed(4)} ·{' '}
+                  {result.m5.usedMarketProxy ? 'Equal-weighted market proxy' : 'Explicit benchmark series'}
+                </p>
+              </div>
+              <p className="text-[11px] text-slate-500 max-w-md">{result.m3.engineNote}</p>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs font-mono tabular-nums border-collapse">
+                <thead>
+                  <tr>
+                    <th className="text-left py-2 px-2 text-slate-500 font-medium border-b border-slate-200">
+                      Asset
+                    </th>
+                    <th className="text-right py-2 px-2 text-slate-500 font-medium border-b border-slate-200">
+                      β
+                    </th>
+                    {result.m5.assets.map((a) => (
+                      <th
+                        key={a}
+                        className="text-right py-2 px-2 text-slate-700 font-medium border-b border-slate-200"
+                      >
+                        {a}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {result.m5.assets.map((rowAsset, i) => (
+                    <tr key={rowAsset} className="border-b border-slate-100 last:border-b-0">
+                      <td className="py-2 px-2 font-medium text-slate-900">{rowAsset}</td>
+                      <td className="py-2 px-2 text-right text-slate-600">
+                        {result.m5.betas[rowAsset].toFixed(2)}
+                      </td>
+                      {result.m5.covariance[i].map((val, j) => (
+                        <td
+                          key={result.m5.assets[j]}
+                          className="py-2 px-2 text-right text-slate-900"
+                          style={{ backgroundColor: covColor(val, maxCov) }}
+                        >
+                          {(val * 10000).toFixed(2)}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </>
+      )}
+    </div>
+  );
+}

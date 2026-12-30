@@ -1,0 +1,5 @@
+{
+  "name": "World Quant Brain",
+  "description": "Quantitative alpha research workbench migrating the six-module LSTAR/ElasticNet/Ensemble/Fama-MacBeth/Ledoit-Wolf/REF pipeline, Alpha lifecycle manager, dual-source memory, meta-learner, and BRAIN simulation adapter to Node.js.",
+  "requestFramePermissions": []
+}
