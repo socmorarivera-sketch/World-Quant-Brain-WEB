@@ -1,0 +1,178 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidAlphaStatus(s) {
+      return s in ['GENERATED', 'EXPORTED', 'SIMULATED', 'CERTIFIED', 'REJECTED', 'RETIRED'];
+    }
+
+    function isValidAlpha(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'alpha_id', 'expression', 'operation', 'version', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'alpha_id', 'expression', 'expression_hash', 'family', 'config',
+          'parent_id', 'operation', 'version', 'status', 'checks', 'brain_alpha_id',
+          'created_at', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId
+        && isValidId(data.alpha_id)
+        && data.expression is string && data.expression.size() >= 1 && data.expression.size() <= 1000
+        && (!('expression_hash' in data) || (data.expression_hash is string && data.expression_hash.size() <= 128))
+        && (!('family' in data) || (data.family is string && data.family.size() <= 80))
+        && (!('config' in data) || data.config is map)
+        && (!('parent_id' in data) || data.parent_id == null || (data.parent_id is string && data.parent_id.size() <= 64))
+        && data.operation is string && data.operation.size() >= 1 && data.operation.size() <= 80
+        && data.version is number && data.version >= 1 && data.version <= 10000
+        && isValidAlphaStatus(data.status)
+        && (!('checks' in data) || (data.checks is list && data.checks.size() <= 40 && (data.checks.size() == 0 || data.checks[0] is map)))
+        && (!('brain_alpha_id' in data) || data.brain_alpha_id == null || (data.brain_alpha_id is string && data.brain_alpha_id.size() <= 64))
+        && (!('created_at' in data) || (data.created_at is string && data.created_at.size() <= 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEvaluation(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'evaluation_id', 'alpha_id', 'source', 'observed_at', 'metrics', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'evaluation_id', 'alpha_id', 'expression', 'source',
+          'observed_at', 'metrics', 'context', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId
+        && isValidId(data.evaluation_id)
+        && isValidId(data.alpha_id)
+        && (!('expression' in data) || (data.expression is string && data.expression.size() <= 1000))
+        && data.source in ['BRAIN', 'MARKET']
+        && data.observed_at is string && data.observed_at.size() >= 1 && data.observed_at.size() <= 64
+        && data.metrics is map && data.metrics.size() >= 1 && data.metrics.size() <= 40
+        && (!('context' in data) || data.context is map)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidEvent(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'event_id', 'alpha_id', 'old_status', 'new_status', 'evidence', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'event_id', 'alpha_id', 'old_status', 'new_status', 'evidence', 'created_at', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId
+        && data.event_id is number && data.event_id >= 1
+        && isValidId(data.alpha_id)
+        && isValidAlphaStatus(data.old_status)
+        && isValidAlphaStatus(data.new_status)
+        && data.evidence is map
+        && (!('created_at' in data) || (data.created_at is string && data.created_at.size() <= 64))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPnlSeries(data, userId) {
+      return data.keys().hasAll(['ownerId', 'alpha_id', 'dates', 'values', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'alpha_id', 'dates', 'values', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId
+        && isValidId(data.alpha_id)
+        && data.dates is list && data.dates.size() <= 3000 && (data.dates.size() == 0 || data.dates[0] is string)
+        && data.values is list && data.values.size() <= 3000 && (data.values.size() == 0 || data.values[0] is number)
+        && data.dates.size() == data.values.size()
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow read, write: if false;
+
+      match /alphas/{alphaId} {
+        allow get: if isValidId(userId) && isValidId(alphaId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(alphaId) && isOwner(userId)
+          && isValidAlpha(incoming(), userId)
+          && incoming().alpha_id == alphaId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(alphaId) && isOwner(userId)
+          && isValidAlpha(incoming(), userId)
+          && existing().ownerId == request.auth.uid
+          && existing().status != 'RETIRED'
+          && incoming().ownerId == existing().ownerId
+          && incoming().alpha_id == existing().alpha_id
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'checks', 'brain_alpha_id', 'updatedAt'])) ||
+            (incoming().diff(existing()).affectedKeys().hasOnly(['checks', 'brain_alpha_id', 'updatedAt'])) ||
+            (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+          );
+        allow delete: if isValidId(userId) && isValidId(alphaId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /evaluations/{evaluationId} {
+        allow get: if isValidId(userId) && isValidId(evaluationId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(evaluationId) && isOwner(userId)
+          && isValidEvaluation(incoming(), userId)
+          && incoming().evaluation_id == evaluationId
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(evaluationId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /events/{eventId} {
+        allow get: if isValidId(userId) && isValidId(eventId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(eventId) && isOwner(userId)
+          && isValidEvent(incoming(), userId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(eventId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /pnl_series/{alphaId} {
+        allow get: if isValidId(userId) && isValidId(alphaId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(alphaId) && isOwner(userId)
+          && isValidPnlSeries(incoming(), userId)
+          && incoming().alpha_id == alphaId
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(alphaId) && isOwner(userId)
+          && isValidPnlSeries(incoming(), userId)
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().alpha_id == existing().alpha_id
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['dates', 'values', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(alphaId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}

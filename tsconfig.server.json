@@ -10,5 +10,6 @@
     "skipLibCheck": true,
     "resolveJsonModule": true
   },
-  "include": ["server.ts", "src/lib/**/*.ts"]
+  "include": ["server.ts", "src/lib/**/*.ts"],
+  "exclude": ["src/lib/firebase.ts"]
 }

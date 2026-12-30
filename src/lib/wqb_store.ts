@@ -1,7 +1,7 @@
 /**
- * In-memory append-only port of wqb_memory.py, wqb_feedback.py,
- * AlphaManager (wqb_alpha_generator.py), and orchestrator event log.
- * Avoids native SQLite bindings per AI Studio runtime constraints.
+ * In-memory compute store for WQB Alphas, append-only evaluations,
+ * lifecycle events, BRAIN checks, and PnL series (self-correlation matrix).
+ * Synced to/from Cloud Firestore on the authenticated client.
  */
 import crypto from 'node:crypto';
 import type { AlphaCandidate } from './wqb_generator.js';
@@ -16,6 +16,19 @@ export type AlphaStatus =
 
 export type FeedbackSource = 'MARKET' | 'BRAIN';
 
+export interface BrainCheckItem {
+  name: string;
+  result: string;
+  limit?: number | null;
+  value?: number | null;
+}
+
+export interface PnlSeriesRecord {
+  alpha_id: string;
+  dates: string[];
+  values: number[];
+}
+
 export interface AlphaRecord {
   alpha_id: string;
   expression: string;
@@ -26,6 +39,8 @@ export interface AlphaRecord {
   operation: string;
   version: number;
   status: AlphaStatus;
+  checks?: BrainCheckItem[];
+  brain_alpha_id?: string | null;
   created_at: string;
 }
 
@@ -74,8 +89,10 @@ export const BRAIN_METRIC_ALIASES: Record<string, string> = {
   max_drawdown: 'drawdown',
   subuniverse_sharpe: 'subuniverse_sharpe',
   self_correlation: 'self_correlation',
+  prod_correlation: 'prod_correlation',
   correlation: 'correlation',
   stability: 'stability',
+  margin: 'margin',
 };
 
 export const ALPHA_CONFIG_FIELDS = new Set([
@@ -101,17 +118,82 @@ function normalizeCol(name: string): string {
   return name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
 }
 
+function pearsonCorrelation(pairs: [number, number][]): number | null {
+  const n = pairs.length;
+  if (n < 5) return null;
+  let sx = 0, sy = 0;
+  for (const [x, y] of pairs) {
+    sx += x;
+    sy += y;
+  }
+  const mx = sx / n;
+  const my = sy / n;
+  let num = 0, dx2 = 0, dy2 = 0;
+  for (const [x, y] of pairs) {
+    const dx = x - mx;
+    const dy = y - my;
+    num += dx * dy;
+    dx2 += dx * dx;
+    dy2 += dy * dy;
+  }
+  const denom = Math.sqrt(dx2 * dy2);
+  if (denom <= 1e-12) return null;
+  return num / denom;
+}
+
 export class WQBStore {
   private alphas = new Map<string, AlphaRecord>();
   private evaluations: EvaluationRecord[] = [];
   private events: AlphaEventRecord[] = [];
+  private pnlSeries = new Map<string, PnlSeriesRecord>();
   private nextEventId = 1;
 
   reset(): void {
     this.alphas.clear();
     this.evaluations = [];
     this.events = [];
+    this.pnlSeries.clear();
     this.nextEventId = 1;
+  }
+
+  exportSnapshot() {
+    return {
+      alphas: this.listAlphas(),
+      evaluations: this.getEvaluations(),
+      events: this.getEvents(),
+      pnlSeries: Array.from(this.pnlSeries.values()),
+    };
+  }
+
+  hydrate(payload: {
+    alphas?: AlphaRecord[];
+    evaluations?: EvaluationRecord[];
+    events?: AlphaEventRecord[];
+    pnlSeries?: PnlSeriesRecord[];
+  }): void {
+    this.reset();
+    for (const a of payload.alphas ?? []) {
+      this.alphas.set(a.alpha_id, {
+        ...a,
+        config: a.config ?? {},
+        metadata: a.metadata ?? { config: a.config ?? {} },
+        expression_hash: a.expression_hash ?? a.alpha_id,
+      });
+    }
+    for (const ev of payload.evaluations ?? []) {
+      if (this.alphas.has(ev.alpha_id)) {
+        this.evaluations.push(ev);
+      }
+    }
+    let maxId = 0;
+    for (const e of payload.events ?? []) {
+      this.events.push(e);
+      if (e.event_id > maxId) maxId = e.event_id;
+    }
+    this.nextEventId = maxId + 1;
+    for (const p of payload.pnlSeries ?? []) {
+      this.pnlSeries.set(p.alpha_id, p);
+    }
   }
 
   registerAlpha(
@@ -135,9 +217,7 @@ export class WQBStore {
     }
 
     const metadata: Record<string, unknown> = { config };
-    if (parentId !== null) {
-      metadata.lineage = { parent_id: parentId, operation };
-    }
+    if (parentId !== null) metadata.lineage = { parent_id: parentId, operation };
     const identityPayload = `${canonical}\0${stableStringify(metadata)}`;
     const hash = crypto.createHash('sha256').update(identityPayload, 'utf8').digest('hex');
     const alphaId = hash.slice(0, 24);
@@ -155,6 +235,8 @@ export class WQBStore {
       operation,
       version,
       status: 'GENERATED',
+      checks: [],
+      brain_alpha_id: null,
       created_at: new Date().toISOString(),
     };
     this.alphas.set(alphaId, record);
@@ -175,6 +257,98 @@ export class WQBStore {
       parentId: options.parentId,
       operation: options.operation ?? candidate.family,
     });
+  }
+
+  updateAlphaBrainData(alphaId: string, checks: BrainCheckItem[], brainAlphaId?: string) {
+    const rec = this.getAlpha(alphaId);
+    rec.checks = checks.slice(0, 40);
+    if (brainAlphaId) rec.brain_alpha_id = brainAlphaId;
+  }
+
+  pruneAlphas(mode: 'non_brain' | 'unsimulated' = 'non_brain'): {
+    removedIds: string[];
+    removedCount: number;
+    remainingCount: number;
+  } {
+    const removedIds: string[] = [];
+    for (const [id, rec] of this.alphas.entries()) {
+      const hasBrainId = Boolean(rec.brain_alpha_id);
+      const shouldRemove =
+        mode === 'non_brain'
+          ? !hasBrainId
+          : !hasBrainId &&
+            (rec.status === 'GENERATED' || rec.status === 'REJECTED' || rec.status === 'RETIRED');
+      if (shouldRemove) removedIds.push(id);
+    }
+    const removedSet = new Set(removedIds);
+    for (const id of removedIds) {
+      this.alphas.delete(id);
+      this.pnlSeries.delete(id);
+    }
+    this.evaluations = this.evaluations.filter((ev) => !removedSet.has(ev.alpha_id));
+    this.events = this.events.filter((e) => !removedSet.has(e.alpha_id));
+    return {
+      removedIds,
+      removedCount: removedIds.length,
+      remainingCount: this.alphas.size,
+    };
+  }
+
+  savePnlSeries(alphaId: string, dates: string[], values: number[]) {
+    if (!this.alphas.has(alphaId)) return;
+    const len = Math.min(dates.length, values.length, 3000);
+    this.pnlSeries.set(alphaId, {
+      alpha_id: alphaId,
+      dates: dates.slice(-len),
+      values: values.slice(-len),
+    });
+  }
+
+  getPnlSeries(): PnlSeriesRecord[] {
+    return Array.from(this.pnlSeries.values());
+  }
+
+  computeCorrelationMatrix(): {
+    alphaIds: string[];
+    labels: string[];
+    matrix: (number | null)[][];
+    maxPair: { a: string; b: string; corr: number } | null;
+  } {
+    const series = this.getPnlSeries();
+    const alphaIds = series.map((s) => s.alpha_id);
+    const labels = series.map((s) => {
+      const a = this.alphas.get(s.alpha_id);
+      return a ? a.expression.slice(0, 32) : s.alpha_id.slice(0, 10);
+    });
+    const lookups = series.map((s) => {
+      const map = new Map<string, number>();
+      s.dates.forEach((d, i) => {
+        if (Number.isFinite(s.values[i])) map.set(d, s.values[i]);
+      });
+      return map;
+    });
+
+    const n = series.length;
+    const matrix: (number | null)[][] = Array.from({ length: n }, () => new Array(n).fill(null));
+    let maxPair: { a: string; b: string; corr: number } | null = null;
+
+    for (let i = 0; i < n; i++) {
+      matrix[i][i] = 1.0;
+      for (let j = i + 1; j < n; j++) {
+        const pairs: [number, number][] = [];
+        for (const [d, v] of lookups[i].entries()) {
+          const other = lookups[j].get(d);
+          if (other !== undefined) pairs.push([v, other]);
+        }
+        const corr = pearsonCorrelation(pairs);
+        matrix[i][j] = corr;
+        matrix[j][i] = corr;
+        if (corr !== null && (!maxPair || Math.abs(corr) > Math.abs(maxPair.corr))) {
+          maxPair = { a: alphaIds[i], b: alphaIds[j], corr };
+        }
+      }
+    }
+    return { alphaIds, labels, matrix, maxPair };
   }
 
   getAlpha(alphaId: string): AlphaRecord {
@@ -295,7 +469,7 @@ export class WQBStore {
       if (!Object.keys(metrics).length) {
         throw new Error(
           source === 'BRAIN'
-            ? `La fila ${idx} no contiene métricas BRAIN reconocidas (sharpe, fitness, returns, turnover, drawdown, ...).`
+            ? `La fila ${idx} no contiene métricas BRAIN reconocidas.`
             : `La fila ${idx} no contiene métricas numéricas de mercado.`
         );
       }

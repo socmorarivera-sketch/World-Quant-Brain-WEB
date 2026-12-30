@@ -8,11 +8,32 @@ export type AlphaStatus =
   | 'REJECTED'
   | 'RETIRED';
 
+export interface BrainCheckItem {
+  name: string;
+  result: string;
+  limit?: number | null;
+  value?: number | null;
+}
+
+export interface PnlSeriesRecord {
+  alpha_id: string;
+  dates: string[];
+  values: number[];
+}
+
+export interface CorrelationMatrixResult {
+  alphaIds: string[];
+  labels: string[];
+  matrix: (number | null)[][];
+  maxPair: { a: string; b: string; corr: number } | null;
+}
+
 export interface WorkspaceSummary {
   alphaCount: number;
   brainEvaluationCount: number;
   marketEvaluationCount: number;
   eventCount: number;
+  pnlSeriesCount: number;
   statusCounts: Record<AlphaStatus, number>;
   brainCredentialsConfigured: boolean;
   hasPipelineRun: boolean;
@@ -86,11 +107,14 @@ export interface PipelineOutput {
 export interface AlphaRecord {
   alpha_id: string;
   expression: string;
+  expression_hash?: string;
   config: Record<string, unknown>;
   parent_id: string | null;
   operation: string;
   version: number;
   status: AlphaStatus;
+  checks?: BrainCheckItem[];
+  brain_alpha_id?: string | null;
   created_at: string;
 }
 

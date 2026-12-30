@@ -5,12 +5,19 @@ import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
 import { runSixModulePipeline, type PipelineInput } from './src/lib/pipeline.js';
 import { buildSyntheticPipelineDataset, seedSampleAlphaWorkspace } from './src/lib/sample_data.js';
-import { AlphaGenerator, OPERATOR_ARITIES } from './src/lib/wqb_generator.js';
+import {
+  AlphaGenerator,
+  BRAIN_GROUP_FIELDS,
+  DATAFIELD_PRESETS,
+  OPERATOR_ARITIES,
+} from './src/lib/wqb_generator.js';
 import { WQBStore, type AlphaStatus, type FeedbackSource } from './src/lib/wqb_store.js';
 import { analyzeMetaLearner, proposeLearningCycle, type MetricSpec } from './src/lib/wqb_meta_learner.js';
 import {
   brainEnvConfigured,
   buildBrainPayload,
+  diagnoseBrainAuth,
+  simulateBatchWithBrainAPI,
   simulateWithBrainAPI,
 } from './src/lib/wqb_brain_api.js';
 
@@ -27,7 +34,7 @@ function errorMessage(err: unknown): string {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '10mb' }));
+  app.use(express.json({ limit: '15mb' }));
 
   // Health & workspace summary
   app.get('/api/summary', (_req, res) => {
@@ -49,6 +56,7 @@ async function startServer() {
       brainEvaluationCount: brainEvals.length,
       marketEvaluationCount: marketEvals.length,
       eventCount: events.length,
+      pnlSeriesCount: store.getPnlSeries().length,
       statusCounts,
       brainCredentialsConfigured: brainEnvConfigured(),
       hasPipelineRun: lastPipelineOutput !== null,
@@ -56,7 +64,20 @@ async function startServer() {
     });
   });
 
-  // Load sample Alpha workspace (explicit user action)
+  // Snapshot export / hydrate endpoints for Firestore sync
+  app.get('/api/workspace/snapshot', (_req, res) => {
+    res.json(store.exportSnapshot());
+  });
+
+  app.post('/api/workspace/hydrate', (req, res) => {
+    try {
+      store.hydrate(req.body ?? {});
+      res.json({ ok: true, count: store.listAlphas().length });
+    } catch (err) {
+      res.status(400).json({ error: errorMessage(err) });
+    }
+  });
+
   app.post('/api/workspace/seed', (_req, res) => {
     try {
       const result = seedSampleAlphaWorkspace(store);
@@ -72,7 +93,7 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // Quantitative six-module pipeline
+  // Quantitative six-module pipeline (synthetic OR uploaded real CSV panel)
   app.get('/api/pipeline/last', (_req, res) => {
     res.json({ result: lastPipelineOutput });
   });
@@ -85,9 +106,10 @@ async function startServer() {
         input?: PipelineInput;
         options?: PipelineInput['options'];
       };
-      const baseInput = body.useSample || !body.input
-        ? buildSyntheticPipelineDataset(Number(body.seed) || 2026)
-        : body.input;
+      const baseInput =
+        body.useSample || !body.input
+          ? buildSyntheticPipelineDataset(Number(body.seed) || 2026)
+          : body.input;
       const mergedInput: PipelineInput = {
         ...baseInput,
         options: {
@@ -106,9 +128,13 @@ async function startServer() {
     }
   });
 
-  // Alpha generator & syntax validator
-  app.get('/api/generator/operators', (_req, res) => {
-    res.json({ operators: OPERATOR_ARITIES });
+  // Alpha generator, catalog presets & syntax validator
+  app.get('/api/generator/catalog', (_req, res) => {
+    res.json({
+      operators: OPERATOR_ARITIES,
+      groupFields: BRAIN_GROUP_FIELDS,
+      presets: DATAFIELD_PRESETS,
+    });
   });
 
   app.post('/api/generator/validate', (req, res) => {
@@ -123,14 +149,16 @@ async function startServer() {
 
   app.post('/api/generator/generate', (req, res) => {
     try {
-      const { fields, lookbacks, config, register } = req.body as {
+      const { fields, lookbacks, groupField, includeAdvanced, config, register } = req.body as {
         fields: string[];
         lookbacks: number[];
+        groupField?: string;
+        includeAdvanced?: boolean;
         config?: Record<string, unknown>;
         register?: boolean;
       };
-      const generator = new AlphaGenerator(fields, lookbacks);
-      const candidates = generator.generate();
+      const generator = new AlphaGenerator(fields, lookbacks, OPERATOR_ARITIES, groupField);
+      const candidates = generator.generate(includeAdvanced !== false);
       let registeredCount = 0;
       if (register) {
         for (const cand of candidates) {
@@ -147,9 +175,10 @@ async function startServer() {
   // Alpha registry & lifecycle transitions
   app.get('/api/alphas', (req, res) => {
     try {
-      const status = typeof req.query.status === 'string' && req.query.status !== 'ALL'
-        ? (req.query.status.toUpperCase() as AlphaStatus)
-        : undefined;
+      const status =
+        typeof req.query.status === 'string' && req.query.status !== 'ALL'
+          ? (req.query.status.toUpperCase() as AlphaStatus)
+          : undefined;
       res.json({ alphas: store.listAlphas(status) });
     } catch (err) {
       res.status(400).json({ error: errorMessage(err) });
@@ -171,13 +200,23 @@ async function startServer() {
     }
   });
 
+  app.post('/api/alphas/prune', (req, res) => {
+    try {
+      const mode = req.body?.mode === 'unsimulated' ? 'unsimulated' : 'non_brain';
+      res.json(store.pruneAlphas(mode));
+    } catch (err) {
+      res.status(400).json({ error: errorMessage(err) });
+    }
+  });
+
   app.post('/api/alphas/:alphaId/mutate', (req, res) => {
     try {
       const alpha = store.getAlpha(req.params.alphaId);
       const newLookback = Number(req.body.newLookback);
-      const fields = Array.isArray(req.body.fields) && req.body.fields.length
-        ? req.body.fields
-        : ['close', 'volume', 'returns', 'vwap', 'open', 'high', 'low'];
+      const fields =
+        Array.isArray(req.body.fields) && req.body.fields.length
+          ? req.body.fields
+          : ['close', 'volume', 'returns', 'vwap', 'open', 'high', 'low'];
       const params = (alpha.config._wqb_parameters ?? {}) as Record<string, string | number>;
       const usedFields = [
         ...fields,
@@ -233,16 +272,16 @@ async function startServer() {
     }
   });
 
-  // Audit event log
   app.get('/api/events', (_req, res) => {
     res.json({ events: store.getEvents().slice().reverse() });
   });
 
   // Dual-source evaluations & feedback import
   app.get('/api/evaluations', (req, res) => {
-    const source = typeof req.query.source === 'string' && req.query.source !== 'ALL'
-      ? (req.query.source.toUpperCase() as FeedbackSource)
-      : undefined;
+    const source =
+      typeof req.query.source === 'string' && req.query.source !== 'ALL'
+        ? (req.query.source.toUpperCase() as FeedbackSource)
+        : undefined;
     const alphaId = typeof req.query.alphaId === 'string' ? req.query.alphaId : undefined;
     const evals = store.getEvaluations(alphaId, source).map((ev) => {
       let expression = '';
@@ -311,7 +350,7 @@ async function startServer() {
     }
   });
 
-  // WorldQuant BRAIN API Adapter (server-side proxy only; credentials from process.env)
+  // WorldQuant BRAIN API Adapter + Self-Correlation Matrix
   app.get('/api/brain/status', (_req, res) => {
     const pending = store.listAlphas('GENERATED').concat(store.listAlphas('EXPORTED'));
     res.json({
@@ -319,6 +358,18 @@ async function startServer() {
       baseUrl: 'https://api.worldquantbrain.com',
       pendingCount: pending.length,
     });
+  });
+
+  app.get('/api/brain/correlation', (_req, res) => {
+    res.json(store.computeCorrelationMatrix());
+  });
+
+  app.get('/api/brain/test-auth', async (_req, res) => {
+    try {
+      res.json(await diagnoseBrainAuth());
+    } catch (err) {
+      res.status(500).json({ ok: false, error: errorMessage(err) });
+    }
   });
 
   app.post('/api/brain/preview-payload', (req, res) => {
@@ -336,11 +387,25 @@ async function startServer() {
 
   app.post('/api/brain/simulate', async (req, res) => {
     try {
-      const { alphaId, settings } = req.body as {
+      const { alphaId, settings, fetchPnl } = req.body as {
         alphaId: string;
         settings?: Record<string, unknown>;
+        fetchPnl?: boolean;
       };
-      const result = await simulateWithBrainAPI(store, alphaId, settings ?? {});
+      const result = await simulateWithBrainAPI(store, alphaId, settings ?? {}, { fetchPnl });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: errorMessage(err) });
+    }
+  });
+
+  app.post('/api/brain/simulate-batch', async (req, res) => {
+    try {
+      const { maxAlphas, settings } = req.body as {
+        maxAlphas?: number;
+        settings?: Record<string, unknown>;
+      };
+      const result = await simulateBatchWithBrainAPI(store, maxAlphas ?? 3, settings ?? {});
       res.json(result);
     } catch (err) {
       res.status(400).json({ error: errorMessage(err) });

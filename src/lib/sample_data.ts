@@ -156,6 +156,33 @@ export function seedSampleAlphaWorkspace(store: WQBStore): { alphasCreated: numb
 
       // Advance a few candidates through realistic evidence-backed transitions
       if (idx < 6 && record.status === 'GENERATED') {
+        const sharpeCheck = 1.15 + familyBoost >= 1.25 ? 'PASS' : 'FAIL';
+        const fitnessCheck = (1.15 + familyBoost) * 0.62 >= 1.0 ? 'PASS' : 'FAIL';
+        store.updateAlphaBrainData(
+          record.alpha_id,
+          [
+            { name: 'LOW_SHARPE', result: sharpeCheck, limit: 1.25, value: Number((1.15 + familyBoost).toFixed(2)) },
+            { name: 'LOW_FITNESS', result: fitnessCheck, limit: 1.0, value: Number(((1.15 + familyBoost) * 0.62).toFixed(2)) },
+            { name: 'HIGH_TURNOVER', result: 'PASS', limit: 0.7, value: Number((0.24 + idx * 0.03).toFixed(2)) },
+            { name: 'LOW_SUB_UNIVERSE_SHARPE', result: idx < 4 ? 'PASS' : 'WARNING', limit: 0.55, value: Number((0.72 - idx * 0.06).toFixed(2)) },
+            { name: 'SELF_CORRELATION', result: idx === 1 ? 'WARNING' : 'PASS', limit: 0.7, value: Number((0.32 + idx * 0.08).toFixed(2)) },
+          ],
+          `BR${1000 + idx}`
+        );
+
+        // Synthetic daily PnL series (120 trading days) for self-correlation matrix testing
+        const pnlDates: string[] = [];
+        const pnlVals: number[] = [];
+        const baseD = new Date('2026-04-01T00:00:00Z');
+        for (let k = 0; k < 120; k++) {
+          baseD.setUTCDate(baseD.getUTCDate() + 1);
+          if (baseD.getUTCDay() === 0 || baseD.getUTCDay() === 6) continue;
+          pnlDates.push(baseD.toISOString().slice(0, 10));
+          const common = (idx % 2 === 0 ? 1 : -0.4) * Math.sin(k * 0.19) * 0.004;
+          pnlVals.push(Number((common + 0.005 * randNormal(rng) + 0.0004 * (1 + familyBoost)).toFixed(6)));
+        }
+        store.savePnlSeries(record.alpha_id, pnlDates, pnlVals);
+
         store.recordEvent(record.alpha_id, 'EXPORTED', {
           export_id: `sim_seed_${idx + 1}`,
           platform: 'WorldQuant BRAIN',

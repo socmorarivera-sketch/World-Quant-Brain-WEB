@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Check, AlertCircle, GitBranch, Sparkles, ArrowRight } from 'lucide-react';
 import type { AlphaEventRecord, AlphaRecord, AlphaStatus } from '../lib/types';
 
@@ -44,13 +44,26 @@ function statusTextColor(status: AlphaStatus): string {
   }
 }
 
+function checkColor(result: string): string {
+  if (result === 'PASS') return 'text-emerald-700';
+  if (result === 'FAIL') return 'text-red-700';
+  if (result === 'WARNING') return 'text-amber-700';
+  return 'text-slate-500';
+}
+
 export function AlphasView({ alphas, events, onRefresh }: AlphasViewProps) {
   const [filter, setFilter] = useState<'ALL' | AlphaStatus>('ALL');
   const [search, setSearch] = useState('');
 
+  // Catalog presets
+  const [presets, setPresets] = useState<Record<string, { label: string; fields: string[] }>>({});
+  const [groupFields, setGroupFields] = useState<string[]>(['subindustry', 'industry', 'sector', 'market']);
+
   // Generator controls
   const [fieldsInput, setFieldsInput] = useState('close, volume, returns');
   const [lookbacksInput, setLookbacksInput] = useState('5, 10, 20');
+  const [groupField, setGroupField] = useState('subindustry');
+  const [includeAdvanced, setIncludeAdvanced] = useState(true);
   const [region, setRegion] = useState('USA');
   const [universe, setUniverse] = useState('TOP3000');
   const [delay, setDelay] = useState(1);
@@ -58,10 +71,10 @@ export function AlphasView({ alphas, events, onRefresh }: AlphasViewProps) {
   const [genError, setGenError] = useState<string | null>(null);
 
   // Validator controls
-  const [exprInput, setExprInput] = useState('rank(-ts_delta(close, 10))');
+  const [exprInput, setExprInput] = useState('group_neutralize(ts_decay_linear(rank(-ts_delta(close, 10)), 5), subindustry)');
   const [valResult, setValResult] = useState<{ valid: boolean; error?: string } | null>(null);
 
-  // Selected Alpha for transition / mutation
+  // Selected Alpha
   const [selected, setSelected] = useState<AlphaRecord | null>(null);
   const [targetStatus, setTargetStatus] = useState<AlphaStatus>('EXPORTED');
   const [evidenceValue, setEvidenceValue] = useState('');
@@ -70,6 +83,16 @@ export function AlphasView({ alphas, events, onRefresh }: AlphasViewProps) {
   const [mutateLookback, setMutateLookback] = useState('40');
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+
+  useEffect(() => {
+    fetch('/api/generator/catalog')
+      .then((r) => r.json())
+      .then((d) => {
+        if (d.presets) setPresets(d.presets);
+        if (Array.isArray(d.groupFields)) setGroupFields(d.groupFields);
+      })
+      .catch(() => {});
+  }, []);
 
   const filtered = alphas.filter((a) => {
     if (filter !== 'ALL' && a.status !== filter) return false;
@@ -92,8 +115,7 @@ export function AlphasView({ alphas, events, onRefresh }: AlphasViewProps) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ expression: exprInput, fields }),
     });
-    const data = await res.json();
-    setValResult(data);
+    setValResult(await res.json());
   };
 
   const handleRegisterSingle = async () => {
@@ -104,7 +126,7 @@ export function AlphasView({ alphas, events, onRefresh }: AlphasViewProps) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         expression: exprInput,
-        config: { region, universe, delay, instrument_type: 'EQUITY', neutralization: 'INDUSTRY' },
+        config: { region, universe, delay, instrument_type: 'EQUITY', neutralization: groupField.toUpperCase() },
         operation: 'manual_registration',
       }),
     });
@@ -135,7 +157,9 @@ export function AlphasView({ alphas, events, onRefresh }: AlphasViewProps) {
       body: JSON.stringify({
         fields,
         lookbacks,
-        config: { region, universe, delay, instrument_type: 'EQUITY', neutralization: 'INDUSTRY' },
+        groupField,
+        includeAdvanced,
+        config: { region, universe, delay, instrument_type: 'EQUITY', neutralization: groupField.toUpperCase() },
         register: true,
       }),
     });
@@ -144,8 +168,14 @@ export function AlphasView({ alphas, events, onRefresh }: AlphasViewProps) {
       setGenError(data.error || 'Generation failed');
       return;
     }
-    setGenMessage(`Generated ${data.count} valid expressions (${data.registeredCount} new registered).`);
+    setGenMessage(`Generated ${data.count} expressions (${data.registeredCount} new registered).`);
     await onRefresh();
+  };
+
+  const addPresetFields = (presetFields: string[]) => {
+    const existing = fieldsInput.split(',').map((s) => s.trim()).filter(Boolean);
+    const merged = Array.from(new Set([...existing, ...presetFields]));
+    setFieldsInput(merged.join(', '));
   };
 
   const openAlpha = (a: AlphaRecord) => {
@@ -167,11 +197,7 @@ export function AlphasView({ alphas, events, onRefresh }: AlphasViewProps) {
     else if (targetStatus === 'SIMULATED')
       evidence = { simulation_id: evidenceValue || `sim_${Date.now()}` };
     else if (targetStatus === 'CERTIFIED')
-      evidence = {
-        method: evidenceValue || 'Fama-MacBeth',
-        t_stat: Number(tStat),
-        threshold: Number(threshold),
-      };
+      evidence = { method: evidenceValue || 'Fama-MacBeth', t_stat: Number(tStat), threshold: Number(threshold) };
     else evidence = { reason: evidenceValue || 'Reviewed by researcher' };
 
     const res = await fetch(`/api/alphas/${selected.alpha_id}/transition`, {
@@ -210,13 +236,16 @@ export function AlphasView({ alphas, events, onRefresh }: AlphasViewProps) {
 
   return (
     <div className="space-y-6">
-      {/* Generator & Validator */}
       <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-base font-semibold text-slate-900">Alpha Generator & Syntax Validator</h2>
+            <h2 className="text-base font-semibold text-slate-900">
+              FASTEXPR Alpha Generator & Validator
+            </h2>
             <p className="text-xs text-slate-500">
-              Builds momentum, reversal, deviation, smoothed level, volatility, time-series rank, and correlation expressions using explicit operator arities.
+              Supports <span className="font-mono">group_neutralize</span>, <span className="font-mono">group_rank</span>,{' '}
+              <span className="font-mono">ts_decay_linear</span>, <span className="font-mono">ts_av_diff</span>,{' '}
+              <span className="font-mono">ts_regression</span>, <span className="font-mono">winsorize</span>, and arithmetic expressions.
             </p>
           </div>
           <button
@@ -225,11 +254,28 @@ export function AlphasView({ alphas, events, onRefresh }: AlphasViewProps) {
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors whitespace-nowrap cursor-pointer"
           >
             <Sparkles className="w-3.5 h-3.5" />
-            Generate & Register Family Batch
+            Generate & Register Batch
           </button>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
+        {/* Field preset buttons */}
+        {Object.keys(presets).length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+            <span className="text-slate-500">Add dataset fields:</span>
+            {Object.entries(presets).map(([key, p]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => addPresetFields(p.fields)}
+                className="px-2 py-1 text-slate-700 bg-slate-100 hover:bg-slate-200 rounded cursor-pointer"
+              >
+                + {p.label}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 md:grid-cols-6 gap-3">
           <label className="md:col-span-2 space-y-1">
             <span className="block text-[11px] font-medium text-slate-600">Fields (comma-separated)</span>
             <input
@@ -245,8 +291,22 @@ export function AlphasView({ alphas, events, onRefresh }: AlphasViewProps) {
               type="text"
               value={lookbacksInput}
               onChange={(e) => setLookbacksInput(e.target.value)}
-              className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded bg-slate-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-blue-600"
+              className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded bg-slate-50 focus:bg-white"
             />
+          </label>
+          <label className="space-y-1">
+            <span className="block text-[11px] font-medium text-slate-600">Neutralize group</span>
+            <select
+              value={groupField}
+              onChange={(e) => setGroupField(e.target.value)}
+              className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded bg-slate-50"
+            >
+              {groupFields.map((gf) => (
+                <option key={gf} value={gf}>
+                  {gf}
+                </option>
+              ))}
+            </select>
           </label>
           <label className="space-y-1">
             <span className="block text-[11px] font-medium text-slate-600">Region / Universe</span>
@@ -255,32 +315,42 @@ export function AlphasView({ alphas, events, onRefresh }: AlphasViewProps) {
                 type="text"
                 value={region}
                 onChange={(e) => setRegion(e.target.value.toUpperCase())}
-                className="w-16 px-2 py-1.5 text-xs font-mono border border-slate-200 rounded bg-slate-50 focus:bg-white"
+                className="w-14 px-2 py-1.5 text-xs font-mono border border-slate-200 rounded bg-slate-50"
               />
               <input
                 type="text"
                 value={universe}
                 onChange={(e) => setUniverse(e.target.value.toUpperCase())}
-                className="flex-1 min-w-0 px-2 py-1.5 text-xs font-mono border border-slate-200 rounded bg-slate-50 focus:bg-white"
+                className="flex-1 min-w-0 px-2 py-1.5 text-xs font-mono border border-slate-200 rounded bg-slate-50"
               />
             </div>
           </label>
-          <label className="space-y-1">
-            <span className="block text-[11px] font-medium text-slate-600">Delay</span>
-            <select
-              value={delay}
-              onChange={(e) => setDelay(Number(e.target.value))}
-              className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded bg-slate-50 focus:bg-white"
-            >
-              <option value={1}>1</option>
-              <option value={0}>0</option>
-            </select>
-          </label>
+          <div className="flex items-end gap-2">
+            <label className="flex-1 space-y-1">
+              <span className="block text-[11px] font-medium text-slate-600">Delay</span>
+              <select
+                value={delay}
+                onChange={(e) => setDelay(Number(e.target.value))}
+                className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded bg-slate-50"
+              >
+                <option value={1}>1</option>
+                <option value={0}>0</option>
+              </select>
+            </label>
+            <label className="flex items-center gap-1.5 pb-1.5 text-[11px] text-slate-600 whitespace-nowrap cursor-pointer">
+              <input
+                type="checkbox"
+                checked={includeAdvanced}
+                onChange={(e) => setIncludeAdvanced(e.target.checked)}
+              />
+              Adv
+            </label>
+          </div>
         </div>
 
         <div className="pt-3 border-t border-slate-100 flex flex-wrap items-end gap-3">
           <label className="flex-1 min-w-[260px] space-y-1">
-            <span className="block text-[11px] font-medium text-slate-600">Custom expression</span>
+            <span className="block text-[11px] font-medium text-slate-600">Custom FASTEXPR expression</span>
             <input
               type="text"
               value={exprInput}
@@ -308,11 +378,7 @@ export function AlphasView({ alphas, events, onRefresh }: AlphasViewProps) {
         </div>
 
         {valResult && (
-          <div
-            className={`text-xs flex items-center gap-2 ${
-              valResult.valid ? 'text-emerald-700' : 'text-red-700'
-            }`}
-          >
+          <div className={`text-xs flex items-center gap-2 ${valResult.valid ? 'text-emerald-700' : 'text-red-700'}`}>
             {valResult.valid ? <Check className="w-3.5 h-3.5" /> : <AlertCircle className="w-3.5 h-3.5" />}
             <span>{valResult.valid ? 'Valid local grammar and operator arity.' : valResult.error}</span>
           </div>
@@ -321,7 +387,6 @@ export function AlphasView({ alphas, events, onRefresh }: AlphasViewProps) {
         {genError && <p className="text-xs text-red-700">{genError}</p>}
       </section>
 
-      {/* Main registry + detail split */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
         <section className={`${selected ? 'xl:col-span-8' : 'xl:col-span-12'} bg-white border border-slate-200 rounded-lg`}>
           <div className="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
@@ -353,8 +418,8 @@ export function AlphasView({ alphas, events, onRefresh }: AlphasViewProps) {
               <thead>
                 <tr className="bg-slate-50 text-slate-500 border-b border-slate-200">
                   <th className="text-left py-2.5 px-4 font-medium">Expression</th>
-                  <th className="text-left py-2.5 px-3 font-medium">Family / Op</th>
-                  <th className="text-left py-2.5 px-3 font-medium">Cohort</th>
+                  <th className="text-left py-2.5 px-3 font-medium">Family</th>
+                  <th className="text-right py-2.5 px-3 font-medium">Checks</th>
                   <th className="text-right py-2.5 px-3 font-medium">Ver</th>
                   <th className="text-left py-2.5 px-4 font-medium">Status</th>
                 </tr>
@@ -363,37 +428,39 @@ export function AlphasView({ alphas, events, onRefresh }: AlphasViewProps) {
                 {filtered.length === 0 ? (
                   <tr>
                     <td colSpan={5} className="py-10 text-center text-slate-500">
-                      No Alphas match this view. Generate a batch above or load the sample workspace from the header.
+                      No Alphas match this view. Generate a batch above or load sample Alphas.
                     </td>
                   </tr>
                 ) : (
-                  filtered.map((a) => (
-                    <tr
-                      key={a.alpha_id}
-                      onClick={() => openAlpha(a)}
-                      className={`border-b border-slate-100 last:border-b-0 cursor-pointer transition-colors ${
-                        selected?.alpha_id === a.alpha_id ? 'bg-blue-50/70' : 'hover:bg-slate-50'
-                      }`}
-                    >
-                      <td className="py-2.5 px-4 font-mono text-slate-900 max-w-sm truncate">
-                        {a.expression}
-                      </td>
-                      <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
-                        {String(a.config._wqb_family ?? a.operation)}
-                      </td>
-                      <td className="py-2.5 px-3 text-slate-500 font-mono whitespace-nowrap">
-                        {[a.config.region, a.config.universe, a.config.delay !== undefined ? `D${a.config.delay}` : null]
-                          .filter(Boolean)
-                          .join(' · ') || '—'}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-600">
-                        v{a.version}
-                      </td>
-                      <td className={`py-2.5 px-4 font-medium whitespace-nowrap ${statusTextColor(a.status)}`}>
-                        {a.status}
-                      </td>
-                    </tr>
-                  ))
+                  filtered.map((a) => {
+                    const checks = a.checks ?? [];
+                    const passed = checks.filter((c) => c.result === 'PASS').length;
+                    return (
+                      <tr
+                        key={a.alpha_id}
+                        onClick={() => openAlpha(a)}
+                        className={`border-b border-slate-100 last:border-b-0 cursor-pointer transition-colors ${
+                          selected?.alpha_id === a.alpha_id ? 'bg-blue-50/70' : 'hover:bg-slate-50'
+                        }`}
+                      >
+                        <td className="py-2.5 px-4 font-mono text-slate-900 max-w-sm truncate">
+                          {a.expression}
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
+                          {String(a.config._wqb_family ?? a.operation)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                          {checks.length ? `${passed}/${checks.length}` : '—'}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-600">
+                          v{a.version}
+                        </td>
+                        <td className={`py-2.5 px-4 font-medium whitespace-nowrap ${statusTextColor(a.status)}`}>
+                          {a.status}
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -404,7 +471,10 @@ export function AlphasView({ alphas, events, onRefresh }: AlphasViewProps) {
           <aside className="xl:col-span-4 bg-white border border-slate-200 rounded-lg p-5 space-y-4">
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
-                <p className="text-[11px] font-mono text-slate-500">ID {selected.alpha_id.slice(0, 12)}</p>
+                <p className="text-[11px] font-mono text-slate-500">
+                  ID {selected.alpha_id.slice(0, 12)}
+                  {selected.brain_alpha_id ? ` · ${selected.brain_alpha_id}` : ''}
+                </p>
                 <p className="mt-1 text-xs font-mono text-slate-900 break-all">{selected.expression}</p>
               </div>
               <button
@@ -416,12 +486,26 @@ export function AlphasView({ alphas, events, onRefresh }: AlphasViewProps) {
               </button>
             </div>
 
-            <div className="text-xs text-slate-600 flex items-center gap-2 pt-2 border-t border-slate-100">
-              <span>Status:</span>
-              <span className={`font-semibold ${statusTextColor(selected.status)}`}>{selected.status}</span>
-              <span className="text-slate-300">·</span>
-              <span>Version {selected.version}</span>
-            </div>
+            {selected.checks && selected.checks.length > 0 && (
+              <div className="pt-3 border-t border-slate-100 space-y-1.5">
+                <p className="text-xs font-semibold text-slate-900">BRAIN Checks</p>
+                <table className="w-full text-[11px] font-mono tabular-nums">
+                  <tbody>
+                    {selected.checks.map((c) => (
+                      <tr key={c.name} className="border-b border-slate-100 last:border-b-0">
+                        <td className="py-1 text-slate-700">{c.name}</td>
+                        <td className="py-1 text-right text-slate-500">
+                          {c.value !== null && c.value !== undefined ? c.value : '—'}
+                        </td>
+                        <td className={`py-1 pl-2 text-right font-semibold ${checkColor(c.result)}`}>
+                          {c.result}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
 
             {NEXT_TRANSITIONS[selected.status].length > 0 && (
               <div className="space-y-3 pt-3 border-t border-slate-100">
@@ -429,62 +513,42 @@ export function AlphasView({ alphas, events, onRefresh }: AlphasViewProps) {
                   <ArrowRight className="w-3.5 h-3.5 text-blue-700" />
                   Evidence-backed transition
                 </p>
-                <label className="block space-y-1">
-                  <span className="text-[11px] text-slate-600">Target state</span>
-                  <select
-                    value={targetStatus}
-                    onChange={(e) => setTargetStatus(e.target.value as AlphaStatus)}
-                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded bg-slate-50"
-                  >
-                    {NEXT_TRANSITIONS[selected.status].map((s) => (
-                      <option key={s} value={s}>
-                        {s}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="block space-y-1">
-                  <span className="text-[11px] text-slate-600">
-                    {targetStatus === 'EXPORTED'
-                      ? 'export_id'
-                      : targetStatus === 'SIMULATED'
-                      ? 'simulation_id'
-                      : targetStatus === 'CERTIFIED'
-                      ? 'method'
-                      : 'reason'}
-                  </span>
-                  <input
-                    type="text"
-                    value={evidenceValue}
-                    onChange={(e) => setEvidenceValue(e.target.value)}
-                    placeholder={
-                      targetStatus === 'CERTIFIED' ? 'Fama-MacBeth' : 'Required evidence ID / note'
-                    }
-                    className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded"
-                  />
-                </label>
+                <select
+                  value={targetStatus}
+                  onChange={(e) => setTargetStatus(e.target.value as AlphaStatus)}
+                  className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded bg-slate-50"
+                >
+                  {NEXT_TRANSITIONS[selected.status].map((s) => (
+                    <option key={s} value={s}>
+                      {s}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  value={evidenceValue}
+                  onChange={(e) => setEvidenceValue(e.target.value)}
+                  placeholder={targetStatus === 'CERTIFIED' ? 'Fama-MacBeth' : 'Evidence ID / reason'}
+                  className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded"
+                />
                 {targetStatus === 'CERTIFIED' && (
                   <div className="grid grid-cols-2 gap-2">
-                    <label className="space-y-1">
-                      <span className="text-[11px] text-slate-600">t-stat</span>
-                      <input
-                        type="number"
-                        step={0.05}
-                        value={tStat}
-                        onChange={(e) => setTStat(e.target.value)}
-                        className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-200 rounded"
-                      />
-                    </label>
-                    <label className="space-y-1">
-                      <span className="text-[11px] text-slate-600">threshold</span>
-                      <input
-                        type="number"
-                        step={0.1}
-                        value={threshold}
-                        onChange={(e) => setThreshold(e.target.value)}
-                        className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-200 rounded"
-                      />
-                    </label>
+                    <input
+                      type="number"
+                      step={0.05}
+                      value={tStat}
+                      onChange={(e) => setTStat(e.target.value)}
+                      className="px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-200 rounded"
+                      placeholder="t-stat"
+                    />
+                    <input
+                      type="number"
+                      step={0.1}
+                      value={threshold}
+                      onChange={(e) => setThreshold(e.target.value)}
+                      className="px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-200 rounded"
+                      placeholder="threshold"
+                    />
                   </div>
                 )}
                 <button

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   Activity,
   GitBranch,
@@ -7,6 +8,9 @@ import {
   Globe,
   RotateCcw,
   PlusCircle,
+  LogIn,
+  LogOut,
+  Cloud,
 } from 'lucide-react';
 import type {
   AlphaEventRecord,
@@ -16,6 +20,16 @@ import type {
   ViewTab,
   WorkspaceSummary,
 } from './lib/types';
+import {
+  auth,
+  clearUserWorkspace,
+  deleteAlphasFromFirestore,
+  loadUserWorkspace,
+  signInWithGoogle,
+  signOutUser,
+  syncSnapshotToFirestore,
+  testConnection,
+} from './lib/firebase';
 import { PipelineView } from './components/PipelineView';
 import { AlphasView } from './components/AlphasView';
 import { MemoryView } from './components/MemoryView';
@@ -49,7 +63,14 @@ export default function App() {
   const [evaluations, setEvaluations] = useState<EvaluationRecord[]>([]);
   const [seeding, setSeeding] = useState(false);
 
-  const refreshWorkspace = useCallback(async () => {
+  // Firebase Auth & persistence state
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [syncState, setSyncState] = useState<'idle' | 'syncing' | 'synced' | 'error'>('idle');
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const hasHydratedRef = useRef(false);
+
+  const fetchServerState = useCallback(async () => {
     const [sumRes, alphaRes, evRes, evalRes, pipeRes] = await Promise.all([
       fetch('/api/summary'),
       fetch('/api/alphas'),
@@ -67,43 +88,80 @@ export default function App() {
     }
   }, []);
 
-  useEffect(() => {
-    refreshWorkspace().catch(() => {});
-  }, [refreshWorkspace]);
+  const persistToCloud = useCallback(async (uid: string) => {
+    setSyncState('syncing');
+    setSyncError(null);
+    try {
+      const snapRes = await fetch('/api/workspace/snapshot');
+      if (!snapRes.ok) throw new Error('Failed to export snapshot');
+      const snap = await snapRes.json();
+      await syncSnapshotToFirestore(uid, snap);
+      setSyncState('synced');
+    } catch (e) {
+      setSyncState('error');
+      setSyncError(e instanceof Error ? e.message : 'Sync failed');
+    }
+  }, []);
 
-  const handleRunSamplePipeline = async (params: {
-    seed: number;
-    tThreshold: number;
-    degreesOfFreedom: number;
-    numSimulations: number;
-    riskAversion: number;
-    lookback: number;
-  }) => {
+  const refreshWorkspace = useCallback(
+    async (pushCloud = true) => {
+      await fetchServerState();
+      if (pushCloud && user && hasHydratedRef.current) {
+        await persistToCloud(user.uid);
+      }
+    },
+    [fetchServerState, persistToCloud, user]
+  );
+
+  // Startup connection check & Auth listener
+  useEffect(() => {
+    testConnection().catch(() => {});
+    const unsub = onAuthStateChanged(auth, async (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+      hasHydratedRef.current = false;
+      if (nextUser) {
+        setSyncState('syncing');
+        setSyncError(null);
+        try {
+          const data = await loadUserWorkspace(nextUser.uid);
+          if (data.alphas.length > 0 || data.evaluations.length > 0) {
+            await fetch('/api/workspace/hydrate', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(data),
+            });
+          }
+          hasHydratedRef.current = true;
+          await fetchServerState();
+          setSyncState('synced');
+        } catch (e) {
+          hasHydratedRef.current = true;
+          setSyncState('error');
+          setSyncError(e instanceof Error ? e.message : 'Could not load cloud workspace');
+          await fetchServerState();
+        }
+      } else {
+        setSyncState('idle');
+        await fetchServerState();
+      }
+    });
+    return unsub;
+  }, [fetchServerState]);
+
+  const handleRunPipeline = async (payload: Record<string, unknown>) => {
     setPipelineError(null);
     setPipelineLoading(true);
     try {
       const res = await fetch('/api/pipeline/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          useSample: true,
-          seed: params.seed,
-          options: {
-            m1: { lookback: params.lookback },
-            m4: { tThreshold: params.tThreshold },
-            m6: {
-              degreesOfFreedom: params.degreesOfFreedom,
-              numSimulations: params.numSimulations,
-              riskAversion: params.riskAversion,
-              randomState: params.seed,
-            },
-          },
-        }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Pipeline execution failed');
       setPipelineResult(data.result);
-      await refreshWorkspace();
+      await refreshWorkspace(false);
     } catch (e) {
       setPipelineError(e instanceof Error ? e.message : 'Pipeline execution failed');
     } finally {
@@ -115,7 +173,7 @@ export default function App() {
     setSeeding(true);
     try {
       await fetch('/api/workspace/seed', { method: 'POST' });
-      await refreshWorkspace();
+      await refreshWorkspace(true);
     } finally {
       setSeeding(false);
     }
@@ -125,7 +183,52 @@ export default function App() {
     await fetch('/api/workspace/reset', { method: 'POST' });
     setPipelineResult(null);
     setPipelineError(null);
-    await refreshWorkspace();
+    if (user) {
+      setSyncState('syncing');
+      try {
+        await clearUserWorkspace(user.uid);
+        setSyncState('synced');
+      } catch (e) {
+        setSyncState('error');
+        setSyncError(e instanceof Error ? e.message : 'Failed to clear cloud workspace');
+      }
+    }
+    await fetchServerState();
+  };
+
+  const handlePruneAlphas = async (mode: 'non_brain' | 'unsimulated') => {
+    const res = await fetch('/api/alphas/prune', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode }),
+    });
+    const data = (await res.json()) as {
+      removedIds?: string[];
+      removedCount?: number;
+      remainingCount?: number;
+    };
+    if (!res.ok) throw new Error('Could not clean candidates');
+    if (user && Array.isArray(data.removedIds) && data.removedIds.length > 0) {
+      setSyncState('syncing');
+      try {
+        await deleteAlphasFromFirestore(user.uid, data.removedIds);
+        setSyncState('synced');
+      } catch (e) {
+        setSyncState('error');
+        setSyncError(e instanceof Error ? e.message : 'Failed to prune cloud workspace');
+      }
+    }
+    await fetchServerState();
+    return { removedCount: data.removedCount ?? 0, remainingCount: data.remainingCount ?? 0 };
+  };
+
+  const handleSignIn = async () => {
+    setSyncError(null);
+    try {
+      await signInWithGoogle();
+    } catch (e) {
+      setSyncError(e instanceof Error ? e.message : 'Sign-in cancelled');
+    }
   };
 
   return (
@@ -159,6 +262,43 @@ export default function App() {
           })}
         </nav>
 
+        {/* Cloud Auth / Persistence Status */}
+        <div className="px-4 py-3 border-t border-slate-800 space-y-2">
+          {authReady && user ? (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2 text-[11px] text-slate-300">
+                <span className="inline-flex items-center gap-1.5 truncate">
+                  <Cloud className="w-3.5 h-3.5 shrink-0 text-emerald-400" />
+                  <span className="truncate">{user.email || user.displayName}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => signOutUser()}
+                  title="Sign out"
+                  className="text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <p className="text-[10px] font-mono text-slate-400">
+                Firestore: {syncState === 'syncing' ? 'syncing...' : syncState === 'synced' ? 'synced' : syncState === 'error' ? 'error' : 'ready'}
+              </p>
+              {syncError && (
+                <p className="text-[10px] text-amber-300 break-words">{syncError.slice(0, 120)}</p>
+              )}
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={handleSignIn}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-[11px] font-medium text-white bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-md cursor-pointer"
+            >
+              <LogIn className="w-3.5 h-3.5" />
+              Sign in to Save (Cloud)
+            </button>
+          )}
+        </div>
+
         <div className="p-4 border-t border-slate-800 space-y-2 text-[11px] font-mono tabular-nums text-slate-400">
           <div className="flex justify-between">
             <span>Alphas</span>
@@ -171,6 +311,10 @@ export default function App() {
           <div className="flex justify-between">
             <span>MARKET evals</span>
             <span className="text-slate-200">{summary?.marketEvaluationCount ?? 0}</span>
+          </div>
+          <div className="flex justify-between">
+            <span>PnL series</span>
+            <span className="text-slate-200">{summary?.pnlSeriesCount ?? 0}</span>
           </div>
           <div className="flex justify-between">
             <span>Audit events</span>
@@ -204,7 +348,7 @@ export default function App() {
               type="button"
               onClick={handleResetWorkspace}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md whitespace-nowrap cursor-pointer"
-              title="Reset in-memory workspace"
+              title="Reset workspace"
             >
               <RotateCcw className="w-3.5 h-3.5" />
               Reset
@@ -217,22 +361,25 @@ export default function App() {
             <PipelineView
               result={pipelineResult}
               loading={pipelineLoading}
-              onRunSample={handleRunSamplePipeline}
+              onRunPipeline={handleRunPipeline}
               error={pipelineError}
             />
           )}
           {activeTab === 'alphas' && (
-            <AlphasView alphas={alphas} events={events} onRefresh={refreshWorkspace} />
+            <AlphasView alphas={alphas} events={events} onRefresh={() => refreshWorkspace(true)} />
           )}
           {activeTab === 'memory' && (
-            <MemoryView evaluations={evaluations} onRefresh={refreshWorkspace} />
+            <MemoryView evaluations={evaluations} onRefresh={() => refreshWorkspace(true)} />
           )}
-          {activeTab === 'meta' && <MetaLearnerView onRefreshWorkspace={refreshWorkspace} />}
+          {activeTab === 'meta' && (
+            <MetaLearnerView onRefreshWorkspace={() => refreshWorkspace(true)} />
+          )}
           {activeTab === 'brain' && (
             <BrainAdapterView
               alphas={alphas}
               configured={Boolean(summary?.brainCredentialsConfigured)}
-              onRefresh={refreshWorkspace}
+              onRefresh={() => refreshWorkspace(true)}
+              onPrune={handlePruneAlphas}
             />
           )}
         </main>

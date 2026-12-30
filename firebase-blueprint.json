@@ -1,0 +1,221 @@
+{
+  "entities": {
+    "Alpha": {
+      "title": "Alpha",
+      "description": "Registered Alpha expression candidate with configuration, lineage, lifecycle status, and BRAIN checks.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning researcher.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "alpha_id": {
+          "type": "string",
+          "description": "Stable SHA-256 prefix identifier for expression and config.",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "expression": {
+          "type": "string",
+          "description": "WorldQuant BRAIN FASTEXPR expression.",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "expression_hash": {
+          "type": "string",
+          "description": "Full SHA-256 hex digest of expression and config.",
+          "maxLength": 128
+        },
+        "family": {
+          "type": "string",
+          "description": "Alpha signal family label.",
+          "maxLength": 80
+        },
+        "config": {
+          "type": "object",
+          "description": "Simulation configuration map."
+        },
+        "parent_id": {
+          "type": "string",
+          "description": "Optional parent alpha_id for mutations.",
+          "maxLength": 64
+        },
+        "operation": {
+          "type": "string",
+          "description": "Origin operation or mutation label.",
+          "maxLength": 80
+        },
+        "version": {
+          "type": "number",
+          "description": "Lineage version integer."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["GENERATED", "EXPORTED", "SIMULATED", "CERTIFIED", "REJECTED", "RETIRED"]
+        },
+        "checks": {
+          "type": "array",
+          "description": "Bounded list of BRAIN simulation check results (<= 40)."
+        },
+        "brain_alpha_id": {
+          "type": "string",
+          "description": "Remote WorldQuant BRAIN Alpha ID if simulated.",
+          "maxLength": 64
+        },
+        "created_at": {
+          "type": "string",
+          "description": "ISO creation timestamp for display.",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp on update."
+        }
+      },
+      "required": ["ownerId", "alpha_id", "expression", "operation", "version", "status", "createdAt", "updatedAt"]
+    },
+    "Evaluation": {
+      "title": "Evaluation",
+      "description": "Append-only BRAIN or MARKET evaluation observation for an Alpha.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "evaluation_id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "alpha_id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "expression": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "source": {
+          "type": "string",
+          "enum": ["BRAIN", "MARKET"]
+        },
+        "observed_at": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "metrics": {
+          "type": "object",
+          "description": "Numeric evaluation metrics map."
+        },
+        "context": {
+          "type": "object",
+          "description": "Contextual metadata map."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "evaluation_id", "alpha_id", "source", "observed_at", "metrics", "createdAt"]
+    },
+    "AlphaEvent": {
+      "title": "AlphaEvent",
+      "description": "Immutable lifecycle state transition audit record.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "event_id": {
+          "type": "number"
+        },
+        "alpha_id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "old_status": {
+          "type": "string",
+          "enum": ["GENERATED", "EXPORTED", "SIMULATED", "CERTIFIED", "REJECTED", "RETIRED"]
+        },
+        "new_status": {
+          "type": "string",
+          "enum": ["GENERATED", "EXPORTED", "SIMULATED", "CERTIFIED", "REJECTED", "RETIRED"]
+        },
+        "evidence": {
+          "type": "object"
+        },
+        "created_at": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "event_id", "alpha_id", "old_status", "new_status", "evidence", "createdAt"]
+    },
+    "PnlSeries": {
+      "title": "PnlSeries",
+      "description": "Daily PnL return series for an Alpha used to compute local self-correlation.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "alpha_id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dates": {
+          "type": "array",
+          "description": "Bounded list of ISO date strings (<= 3000)."
+        },
+        "values": {
+          "type": "array",
+          "description": "Bounded list of daily PnL numeric values (<= 3000)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "alpha_id", "dates", "values", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/alphas/{alphaId}": {
+      "schema": { "$ref": "#/entities/Alpha" },
+      "description": "Private researcher Alpha candidates and lifecycle records."
+    },
+    "/users/{userId}/evaluations/{evaluationId}": {
+      "schema": { "$ref": "#/entities/Evaluation" },
+      "description": "Private append-only BRAIN and MARKET evaluations."
+    },
+    "/users/{userId}/events/{eventId}": {
+      "schema": { "$ref": "#/entities/AlphaEvent" },
+      "description": "Private append-only lifecycle transition audit events."
+    },
+    "/users/{userId}/pnl_series/{alphaId}": {
+      "schema": { "$ref": "#/entities/PnlSeries" },
+      "description": "Private daily PnL series for self-correlation screening."
+    }
+  }
+}
